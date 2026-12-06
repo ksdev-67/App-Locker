@@ -1,0 +1,2160 @@
+package ks.dev.applocker.app
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+class MainActivity : FragmentActivity() {
+    private val authed = mutableStateOf(false)
+    private val hasCred = mutableStateOf(false)
+    private val tick = mutableIntStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        hasCred.value = Store.hasCredential(this)
+        authed.value = LockState.mainAuthed
+        setContent {
+            AppLockerTheme {
+                val phase = when {
+                    !hasCred.value -> 0
+                    !authed.value -> 1
+                    else -> 2
+                }
+                AnimatedContent(
+                    targetState = phase,
+                    transitionSpec = { fadeIn(tween(350)) togetherWith fadeOut(tween(250)) },
+                    label = "phase"
+                ) { p ->
+                    when (p) {
+                        0 -> Onboarding(
+                            this@MainActivity, tick.intValue,
+                            if (Store.wasOnboarded(this@MainActivity)) 1 else 0
+                        ) {
+                            hasCred.value = true
+                            authed.value = true
+                            LockState.mainAuthed = true
+                        }
+                        1 -> Gate(
+                            this@MainActivity,
+                            onOk = { authed.value = true; LockState.mainAuthed = true },
+                            onForgot = { hasCred.value = false }
+                        )
+                        else -> Home(this@MainActivity, tick.intValue) {
+                            hasCred.value = false
+                            authed.value = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (hasCred.value && !Store.hasCredential(this)) hasCred.value = false
+        authed.value = LockState.mainAuthed
+    }
+
+    override fun onResume() {
+        super.onResume()
+        tick.intValue = tick.intValue + 1
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && SystemClock.elapsedRealtime() > LockState.graceUntil) {
+            LockState.mainAuthed = false
+        }
+    }
+}
+
+// ---------- Gate (App Locker locks itself) ----------
+
+@Composable
+fun Gate(act: FragmentActivity, onOk: () -> Unit, onForgot: () -> Unit) {
+    val kind = remember { Store.kind(act) }
+    val pinLen = remember { Store.pinLength(act) }
+    val question = remember { Store.question(act) }
+    val fp = remember { Store.fingerprintEnabled(act) && Bio.available(act) }
+    LockScreen(
+        title = "Welcome back",
+        subtitle = "Unlock App Locker to manage your locked apps",
+        appIcon = null,
+        kind = kind,
+        pinLen = pinLen,
+        question = question,
+        fingerprint = fp,
+        onFingerprint = { Bio.prompt(act, "Unlock App Locker") { onOk() } },
+        verify = { Store.verify(act, it) },
+        verifyAnswer = { Store.checkAnswer(act, it) },
+        onSuccess = onOk,
+        onForgotSuccess = {
+            Store.clearCredential(act)
+            onForgot()
+        }
+    )
+}
+
+// ---------- Onboarding ----------
+
+@Composable
+fun StepDots(current: Int, total: Int) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 8.dp)) {
+        repeat(total) { i ->
+            val w by animateDpAsState(if (i == current) 26.dp else 8.dp, label = "w")
+            val c by animateColorAsState(if (i <= current) Accent else Idle, label = "c")
+            Box(Modifier.height(8.dp).width(w).clip(CircleShape).background(c))
+        }
+    }
+}
+
+@Composable
+fun Onboarding(act: FragmentActivity, tick: Int, startStep: Int, onFinished: () -> Unit) {
+    var step by remember { mutableIntStateOf(startStep) }
+    var kind by remember { mutableStateOf(Kind.PIN) }
+    var pending by remember { mutableStateOf("") }
+    var pendingKind by remember { mutableStateOf(Kind.PIN) }
+
+    Backdrop {
+        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 20.dp)) {
+            StepDots(step, 4)
+            Spacer(Modifier.height(16.dp))
+            AnimatedContent(
+                targetState = step,
+                modifier = Modifier.weight(1f),
+                transitionSpec = {
+                    (slideInHorizontally(tween(300)) { it / 3 } + fadeIn(tween(300))) togetherWith
+                        (slideOutHorizontally(tween(250)) { -it / 3 } + fadeOut(tween(200)))
+                },
+                label = "steps"
+            ) { s ->
+                val scroll = rememberScrollState()
+                val flat = s == 1 && kind == Kind.PATTERN
+                Column(
+                    Modifier.fillMaxSize().then(if (flat) Modifier else Modifier.verticalScroll(scroll)),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    when (s) {
+                        0 -> {
+                            Spacer(Modifier.height(56.dp))
+                            LockBadge()
+                            Spacer(Modifier.height(28.dp))
+                            Text("App Locker", color = TextHi, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "Lock any app with a PIN, password, pattern or fingerprint. App Locker also protects itself, so it cannot be opened or uninstalled without your password.",
+                                color = TextLo, textAlign = TextAlign.Center
+                            )
+                            Spacer(Modifier.height(36.dp))
+                            PrimaryButton("Get started") { step = 1 }
+                            Spacer(Modifier.height(28.dp))
+                            BrandFooter()
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        1 -> {
+                            Text("Choose how to unlock", color = TextHi, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("You will use this for every locked app.", color = TextLo)
+                            Spacer(Modifier.height(18.dp))
+                            KindChips(kind) { kind = it }
+                            Spacer(Modifier.height(24.dp))
+                            CredentialSetup(kind) { secret ->
+                                pending = secret
+                                pendingKind = kind
+                                step = 2
+                            }
+                        }
+                        2 -> {
+                            Text("Security question", color = TextHi, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "If you ever forget your password, answering this unlocks and removes it so you can set a new one.",
+                                color = TextLo
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            QuestionSetup("Save and continue") { q, a ->
+                                Store.setCredential(act, pendingKind, pending)
+                                Store.setQuestion(act, q, a)
+                                step = 3
+                            }
+                        }
+                        else -> {
+                            Text("Turn on protection", color = TextHi, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                            Text("Enable the two required items so locks can appear.", color = TextLo)
+                            Spacer(Modifier.height(16.dp))
+                            PermissionsPanel(act, tick)
+                            Spacer(Modifier.height(20.dp))
+                            PrimaryButton("Finish") { onFinished() }
+                            Spacer(Modifier.height(8.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Home: one glass backdrop, floating glass tab bar ----------
+
+@Composable
+fun Home(act: FragmentActivity, tick: Int, onPasswordRemoved: () -> Unit) {
+    var tab by remember { mutableIntStateOf(0) }
+    var sub by remember { mutableStateOf("") }
+
+    BackHandler(enabled = tab != 0 || sub.isNotEmpty()) {
+        if (sub.isNotEmpty()) sub = "" else tab = 0
+    }
+
+    Backdrop {
+        AnimatedContent(
+            targetState = tab,
+            transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(180)) },
+            label = "tabs"
+        ) { t ->
+            if (t == 0) {
+                AppsScreen(act, tick) { tab = 1 }
+            } else {
+                SettingsScreen(act, tick, sub, { sub = it }, onPasswordRemoved)
+            }
+        }
+        AnimatedVisibility(
+            visible = sub.isEmpty(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(200)) + slideInVertically(tween(260)) { it },
+            exit = fadeOut(tween(150)) + slideOutVertically(tween(200)) { it }
+        ) {
+            GlassNavBar(tab) { tab = it }
+        }
+    }
+}
+
+@Composable
+fun GlassNavBar(selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
+    Row(
+        modifier.padding(horizontal = 40.dp, vertical = 18.dp).fillMaxWidth()
+            .glass(RoundedCornerShape(32.dp), strength = 1.3f).padding(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        NavItem("Apps", Icons.Filled.Lock, selected == 0, Modifier.weight(1f)) { onSelect(0) }
+        NavItem("Settings", Icons.Filled.Settings, selected == 1, Modifier.weight(1f)) { onSelect(1) }
+    }
+}
+
+@Composable
+private fun NavItem(label: String, icon: ImageVector, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val bg by animateColorAsState(if (on) Color.White.copy(alpha = 0.22f) else Color.Transparent, label = "nav")
+    val tint by animateColorAsState(if (on) Color.White else TextLo, label = "navTint")
+    Row(
+        modifier.height(46.dp).clip(RoundedCornerShape(26.dp)).background(bg)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(label, color = tint, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+    }
+}
+
+// ---------- Apps tab ----------
+
+data class AppItem(val pkg: String, val label: String, val icon: ImageBitmap)
+
+suspend fun loadApps(ctx: Context): List<AppItem> = withContext(Dispatchers.Default) {
+    val pm = ctx.packageManager
+    val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    pm.queryIntentActivities(main, 0)
+        .filter { it.activityInfo.packageName != ctx.packageName }
+        .distinctBy { it.activityInfo.packageName }
+        .map { ri ->
+            AppItem(
+                ri.activityInfo.packageName,
+                ri.loadLabel(pm).toString(),
+                ri.loadIcon(pm).toBitmap(96, 96).asImageBitmap()
+            )
+        }
+        .sortedBy { it.label.lowercase() }
+}
+
+@Composable
+fun AppsScreen(act: FragmentActivity, tick: Int, onFinishSetup: () -> Unit) {
+    var apps by remember { mutableStateOf<List<AppItem>?>(null) }
+    var locked by remember { mutableStateOf(Store.lockedApps(act)) }
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { apps = loadApps(act) }
+    val ready = remember(tick) { Perm.accessibilityOn(act) && Perm.overlayOn(act) }
+    val fpOn = remember(tick) { Store.fingerprintEnabled(act) && Bio.available(act) }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        Spacer(Modifier.height(22.dp))
+        Text("App Locker", color = TextHi, fontSize = 30.sp, fontWeight = FontWeight.ExtraBold)
+        Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            BrandMark(16.dp)
+            Spacer(Modifier.width(6.dp))
+            Text("Owned by $BRAND_OWNER · Developed by $BRAND_DEV", color = TextLo, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(16.dp))
+
+        val list = apps
+        val total = list?.size ?: 0
+        val lockedCount = list?.count { it.pkg in locked } ?: locked.size
+        HeroCard(ready, lockedCount, total, fpOn, onFinishSetup)
+        Spacer(Modifier.height(14.dp))
+        GlassSegmented(listOf("All", "Locked", "Unlocked"), filter) { filter = it }
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            shape = RoundedCornerShape(20.dp),
+            placeholder = { Text("Search apps") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = TextLo) },
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(10.dp))
+
+        if (list == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Accent)
+            }
+        } else {
+            val shown = remember(list, query, filter, locked) {
+                list.filter { it.label.contains(query.trim(), ignoreCase = true) }
+                    .filter {
+                        when (filter) {
+                            1 -> it.pkg in locked
+                            2 -> it.pkg !in locked
+                            else -> true
+                        }
+                    }
+            }
+            if (shown.isEmpty()) {
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Text(
+                        "No apps here yet",
+                        color = TextLo, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(24.dp)
+                    )
+                }
+            }
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 110.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                itemsIndexed(shown, key = { _, a -> a.pkg }) { i, app ->
+                    AppRow(app, app.pkg in locked, i) { on ->
+                        locked = if (on) locked + app.pkg else locked - app.pkg
+                        Store.setLockedApps(act, locked)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun HeroCard(ready: Boolean, locked: Int, total: Int, fingerprint: Boolean, onFix: () -> Unit) {
+    val tone by animateColorAsState(if (ready) Good else Warn, label = "tone")
+    val lockedAnim by animateIntAsState(locked, tween(600), label = "lockedCount")
+    GlassCard(Modifier.fillMaxWidth(), RoundedCornerShape(28.dp), strength = 1.2f) {
+        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+            ProgressRing(if (total == 0) 0f else locked.toFloat() / total, Modifier.size(84.dp)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("$lockedAnim", color = TextHi, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text("locked", color = TextLo, fontSize = 11.sp)
+                }
+            }
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(9.dp).background(tone, CircleShape))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (ready) "Protection active" else "Setup needed",
+                        color = TextHi, fontWeight = FontWeight.SemiBold, fontSize = 17.sp
+                    )
+                }
+                Text(
+                    if (ready) "$locked of $total apps are locked" else "Enable the required permissions to start locking",
+                    color = TextLo, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)
+                )
+                Spacer(Modifier.height(10.dp))
+                if (ready) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("Fingerprint", fingerprint)
+                        Pill("Self-lock", true)
+                    }
+                } else {
+                    SmallGlassButton("Finish setup", onFix)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProgressRing(fraction: Float, modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
+    val f by animateFloatAsState(fraction, tween(700), label = "ring")
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val stroke = 9.dp.toPx()
+            val inset = stroke / 2f
+            val arcSize = Size(size.width - stroke, size.height - stroke)
+            drawArc(
+                Color.White.copy(alpha = 0.14f), 0f, 360f, false,
+                Offset(inset, inset), arcSize, style = Stroke(stroke)
+            )
+            if (f > 0.001f) {
+                drawArc(
+                    Brush.sweepGradient(listOf(Cyan, Accent, Violet, Cyan)), -90f, 360f * f, false,
+                    Offset(inset, inset), arcSize, style = Stroke(stroke, cap = StrokeCap.Round)
+                )
+            }
+        }
+        content()
+    }
+}
+
+@Composable
+fun Pill(text: String, on: Boolean) {
+    val c = if (on) Good else TextLo
+    Text(
+        text, color = c, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.glass(RoundedCornerShape(12.dp), tint = c, strength = 0.7f)
+            .padding(horizontal = 9.dp, vertical = 4.dp)
+    )
+}
+
+@Composable
+fun SmallGlassButton(text: String, onClick: () -> Unit) {
+    Text(
+        text, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.glass(RoundedCornerShape(14.dp), tint = Warn, strength = 1.6f)
+            .clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp)
+    )
+}
+
+@Composable
+fun GlassSegmented(options: List<String>, selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
+    BoxWithConstraints(
+        modifier.fillMaxWidth().height(46.dp).glass(RoundedCornerShape(23.dp), strength = 0.8f).padding(4.dp)
+    ) {
+        val segW = maxWidth / options.size
+        val x by animateDpAsState(
+            segW * selected, spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow), label = "seg"
+        )
+        Box(
+            Modifier.offset(x = x).width(segW).fillMaxHeight().clip(RoundedCornerShape(19.dp))
+                .background(Brush.linearGradient(listOf(Accent.copy(alpha = 0.85f), Violet.copy(alpha = 0.85f))))
+        )
+        Row(Modifier.fillMaxSize()) {
+            options.forEachIndexed { i, o ->
+                Box(
+                    Modifier.weight(1f).fillMaxHeight().clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { onSelect(i) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        o, color = if (i == selected) Color.White else TextLo,
+                        fontWeight = FontWeight.SemiBold, fontSize = 13.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun glassSwitchColors() = SwitchDefaults.colors(
+    checkedThumbColor = Color.White, checkedTrackColor = Accent, checkedBorderColor = Accent,
+    uncheckedThumbColor = TextLo, uncheckedTrackColor = Color.White.copy(alpha = 0.12f),
+    uncheckedBorderColor = Hairline
+)
+
+@Composable
+fun AppRow(app: AppItem, locked: Boolean, index: Int, onToggle: (Boolean) -> Unit) {
+    val visible = remember { MutableTransitionState(false) }
+    LaunchedEffect(Unit) {
+        if (index < 10) delay(index * 40L)
+        visible.targetState = true
+    }
+    AnimatedVisibility(
+        visibleState = visible,
+        enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 3 }
+    ) {
+        val tint by animateColorAsState(if (locked) Accent else Color.White, label = "rowTint")
+        Row(
+            Modifier.fillMaxWidth()
+                .glass(RoundedCornerShape(22.dp), tint = tint, strength = if (locked) 1.3f else 0.85f)
+                .clickable { onToggle(!locked) }
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
+                    .background(Color.White.copy(alpha = 0.10f))
+                    .border(1.dp, Hairline, RoundedCornerShape(14.dp))
+                    .padding(4.dp)
+            ) {
+                Image(bitmap = app.icon, contentDescription = null, modifier = Modifier.fillMaxSize())
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    app.label, color = TextHi, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    if (locked) "Locked" else "Open",
+                    color = if (locked) Accent else TextLo, fontSize = 12.sp
+                )
+            }
+            Switch(checked = locked, onCheckedChange = onToggle, colors = glassSwitchColors())
+        }
+    }
+}
+
+// ---------- Settings tab ----------
+
+@Composable
+fun Header(title: String, onBack: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextHi)
+        }
+        Text(title, color = TextHi, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+fun SectionTitle(text: String) {
+    Text(
+        text.uppercase(), color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+        letterSpacing = 1.sp, modifier = Modifier.padding(top = 14.dp, start = 4.dp)
+    )
+}
+
+@Composable
+fun SettingRow(title: String, subtitle: String, danger: Boolean = false, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .glass(RoundedCornerShape(20.dp), tint = if (danger) Bad else Color.White)
+            .clickable { onClick() }.padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = if (danger) Bad else TextHi, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = TextLo, fontSize = 12.sp)
+        }
+        Text("›", color = TextLo, fontSize = 22.sp)
+    }
+}
+
+@Composable
+fun SwitchRow(title: String, desc: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = TextHi, fontWeight = FontWeight.SemiBold)
+            Text(desc, color = TextLo, fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled, colors = glassSwitchColors())
+    }
+}
+
+@Composable
+fun PermRow(title: String, desc: String, ok: Boolean, action: String?, onAction: () -> Unit) {
+    val c by animateColorAsState(if (ok) Good else Warn, label = "perm")
+    Row(
+        Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(38.dp).background(c.copy(alpha = 0.2f), CircleShape)
+                .border(1.dp, c.copy(alpha = 0.5f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                if (ok) Icons.Filled.Check else Icons.Filled.Warning,
+                contentDescription = null, tint = c, modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = TextHi, fontWeight = FontWeight.SemiBold)
+            Text(desc, color = TextLo, fontSize = 12.sp)
+        }
+        if (action != null) {
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = onAction) { Text(action, color = Accent, fontWeight = FontWeight.SemiBold) }
+        }
+    }
+}
+
+@Composable
+fun HintCard(text: String, button: String, onClick: () -> Unit) {
+    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp), tint = Warn).padding(14.dp)) {
+        Text(text, color = TextHi, fontSize = 13.sp)
+        TextButton(onClick = onClick) { Text(button, color = Warn, fontWeight = FontWeight.SemiBold) }
+    }
+}
+
+@Composable
+fun PermissionsPanel(act: FragmentActivity, tick: Int) {
+    var bump by remember { mutableIntStateOf(0) }
+    val acc = remember(tick, bump) { Perm.accessibilityOn(act) }
+    val ovl = remember(tick, bump) { Perm.overlayOn(act) }
+    val adm = remember(tick, bump) { Perm.adminOn(act) }
+    val bio = remember(tick, bump) { Bio.available(act) }
+    val enroll = remember(tick, bump) { Bio.needsEnroll(act) }
+    val why = remember(tick, bump) { Bio.reason(act) }
+    var fp by remember { mutableStateOf(Store.fingerprintEnabled(act)) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        PermRow(
+            "Accessibility service",
+            "Lets App Locker notice when a locked app opens. Required.",
+            acc, if (acc) null else "Enable"
+        ) { Sys.openAccessibility(act) }
+        AnimatedVisibility(visible = !acc) {
+            HintCard(
+                "Toggle greyed out? Open App info, tap the three dots, choose Allow restricted settings, then try again.",
+                "Open App info"
+            ) { Sys.openAppInfo(act) }
+        }
+        PermRow(
+            "Display over other apps",
+            "Lets the lock screen appear on top of apps. Required.",
+            ovl, if (ovl) null else "Allow"
+        ) { Sys.openOverlay(act) }
+        PermRow(
+            "Uninstall protection",
+            "Device admin: App Locker cannot be uninstalled until the password is entered. Recommended.",
+            adm, if (adm) "Turn off" else "Activate"
+        ) {
+            if (adm) {
+                Sys.removeAdmin(act)
+                bump = bump + 1
+            } else {
+                Sys.requestAdmin(act)
+            }
+        }
+        PermRow(
+            "Fingerprint",
+            if (bio) "Sensor ready. Unlock apps with your finger." else why,
+            bio,
+            if (bio) "Test" else if (enroll) "Add" else null
+        ) {
+            if (bio) {
+                Bio.prompt(act, "Test fingerprint") {
+                    Toast.makeText(act, "Fingerprint works", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Bio.openEnroll(act)
+            }
+        }
+        SwitchRow(
+            "Use fingerprint to unlock",
+            "Optional. Your password always works too.",
+            checked = fp && bio,
+            enabled = bio
+        ) {
+            fp = it
+            Store.setFingerprint(act, it)
+        }
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    act: FragmentActivity,
+    tick: Int,
+    sub: String,
+    setSub: (String) -> Unit,
+    onPasswordRemoved: () -> Unit
+) {
+    var protect by remember { mutableStateOf(Store.protectSelf(act)) }
+    var ck by remember { mutableStateOf(Store.kind(act)) }
+    var confirmRemove by remember { mutableStateOf(false) }
+    var confirmUnlockAll by remember { mutableStateOf(false) }
+
+    AnimatedContent(
+        targetState = sub,
+        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(160)) },
+        label = "settings"
+    ) { s ->
+        val scroll = rememberScrollState()
+        when (s) {
+            "change" -> Column(
+                Modifier.fillMaxSize().padding(20.dp)
+                    .then(if (ck == Kind.PATTERN) Modifier else Modifier.verticalScroll(scroll)),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Header("Change lock method") { setSub("") }
+                Spacer(Modifier.height(12.dp))
+                KindChips(ck) { ck = it }
+                Spacer(Modifier.height(22.dp))
+                CredentialSetup(ck) { secret ->
+                    Store.setCredential(act, ck, secret)
+                    Toast.makeText(act, "Lock method updated", Toast.LENGTH_SHORT).show()
+                    setSub("")
+                }
+            }
+            "question" -> Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(scroll)) {
+                Header("Security question") { setSub("") }
+                Spacer(Modifier.height(12.dp))
+                QuestionSetup("Save question") { q, a ->
+                    Store.setQuestion(act, q, a)
+                    Toast.makeText(act, "Security question saved", Toast.LENGTH_SHORT).show()
+                    setSub("")
+                }
+            }
+            else -> Column(
+                Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Spacer(Modifier.height(12.dp))
+                Text("Settings", color = TextHi, fontSize = 30.sp, fontWeight = FontWeight.ExtraBold)
+                SectionTitle("Protection")
+                PermissionsPanel(act, tick)
+                SwitchRow(
+                    "Guard Settings and uninstall screens",
+                    "Ask for your password when Settings or the uninstall dialog shows App Locker",
+                    protect
+                ) {
+                    protect = it
+                    Store.setProtectSelf(act, it)
+                }
+                SectionTitle("Security")
+                SettingRow("Lock method", "Change your PIN, password or pattern") { setSub("change") }
+                SettingRow("Security question", "Used to unlock and remove a forgotten password") { setSub("question") }
+                SectionTitle("Apps")
+                SettingRow("Unlock all apps", "Turn the lock off for every app") { confirmUnlockAll = true }
+                SectionTitle("Danger zone")
+                SettingRow(
+                    "Remove password",
+                    "Nothing stays locked until you create a new password",
+                    danger = true
+                ) { confirmRemove = true }
+                SectionTitle("About")
+                BrandCard()
+                Spacer(Modifier.height(110.dp))
+            }
+        }
+    }
+
+    if (confirmRemove) {
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            containerColor = DialogBg, titleContentColor = TextHi, textContentColor = TextLo,
+            title = { Text("Remove password?") },
+            text = {
+                Text("Your app selection is kept, but nothing is locked until you create a new password. Anyone holding this phone could open locked apps and uninstall App Locker.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemove = false
+                    Store.clearCredential(act)
+                    LockState.mainAuthed = false
+                    onPasswordRemoved()
+                }) { Text("Remove", color = Bad) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel", color = TextLo) } }
+        )
+    }
+
+    if (confirmUnlockAll) {
+        AlertDialog(
+            onDismissRequest = { confirmUnlockAll = false },
+            containerColor = DialogBg, titleContentColor = TextHi, textContentColor = TextLo,
+            title = { Text("Unlock all apps?") },
+            text = { Text("Every app will be unlocked. Your password stays set.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnlockAll = false
+                    Store.setLockedApps(act, emptySet())
+                    Toast.makeText(act, "All apps unlocked", Toast.LENGTH_SHORT).show()
+                }) { Text("Unlock all", color = Accent) }
+            },
+            dismissButton = { TextButton(onClick = { confirmUnlockAll = false }) { Text("Cancel", color = TextLo) } }
+        )
+    }
+}
+
+package ks.dev.applocker.app
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+val Bg = Color(0xFF060919)
+val Panel = Color(0x1FFFFFFF)      // glass fill
+val PanelHi = Color(0x33FFFFFF)
+val DialogBg = Color(0xFF151A36)
+val Accent = Color(0xFF7C8BFF)
+val Violet = Color(0xFFA070FF)
+val Cyan = Color(0xFF4FD1FF)
+val Pink = Color(0xFFFF6FD8)
+val Good = Color(0xFF3DDC97)
+val Warn = Color(0xFFFFB020)
+val Bad = Color(0xFFFF5470)
+val TextHi = Color(0xFFF5F7FF)
+val TextLo = Color(0xFFB4BCDF)
+val Idle = Color(0x4DFFFFFF)
+val Hairline = Color(0x2EFFFFFF)
+
+@Composable
+fun AppLockerTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Accent, secondary = Violet, background = Bg, surface = DialogBg,
+            onPrimary = Color.White, onBackground = TextHi, onSurface = TextHi, error = Bad
+        ),
+        content = content
+    )
+}
+
+@Composable
+fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = TextHi, unfocusedTextColor = TextHi, errorTextColor = TextHi,
+    focusedContainerColor = Panel, unfocusedContainerColor = Panel, errorContainerColor = Panel,
+    focusedBorderColor = Accent, unfocusedBorderColor = Hairline, errorBorderColor = Bad,
+    focusedLabelColor = Accent, unfocusedLabelColor = TextLo, cursorColor = Accent,
+    focusedPlaceholderColor = TextLo, unfocusedPlaceholderColor = TextLo
+)
+
+/** Liquid glass: translucent fill, bright rim light and a soft top highlight. */
+fun Modifier.glass(
+    shape: Shape = RoundedCornerShape(24.dp),
+    tint: Color = Color.White,
+    strength: Float = 1f
+): Modifier = this
+    .clip(shape)
+    .background(
+        Brush.linearGradient(
+            listOf(
+                tint.copy(alpha = (0.20f * strength).coerceAtMost(0.6f)),
+                tint.copy(alpha = (0.07f * strength).coerceAtMost(0.4f))
+            )
+        )
+    )
+    .border(
+        1.dp,
+        Brush.linearGradient(
+            listOf(
+                Color.White.copy(alpha = 0.60f),
+                Color.White.copy(alpha = 0.07f),
+                Color.White.copy(alpha = 0.28f)
+            )
+        ),
+        shape
+    )
+    .drawBehind {
+        val h = size.height * 0.5f
+        drawRect(
+            Brush.verticalGradient(
+                listOf(Color.White.copy(alpha = 0.13f), Color.Transparent),
+                startY = 0f,
+                endY = h
+            ),
+            size = Size(size.width, h)
+        )
+    }
+
+@Composable
+fun GlassCard(
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(24.dp),
+    tint: Color = Color.White,
+    strength: Float = 1f,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(modifier.glass(shape, tint, strength), content = content)
+}
+
+/** Dark base with three slowly drifting colour orbs; the glass panels sit on top. */
+@Composable
+fun Backdrop(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
+    val t = rememberInfiniteTransition(label = "backdrop")
+    val a by t.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(14000, easing = LinearEasing), RepeatMode.Reverse),
+        label = "a"
+    )
+    val b by t.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(19000, easing = LinearEasing), RepeatMode.Reverse),
+        label = "b"
+    )
+    val c by t.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(23000, easing = LinearEasing), RepeatMode.Reverse),
+        label = "c"
+    )
+    Box(modifier.fillMaxSize().background(Bg)) {
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            fun orb(color: Color, cx: Float, cy: Float, r: Float) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        listOf(color.copy(alpha = 0.45f), color.copy(alpha = 0f)),
+                        center = Offset(cx, cy),
+                        radius = r
+                    ),
+                    radius = r,
+                    center = Offset(cx, cy)
+                )
+            }
+            orb(Violet, w * (0.15f + 0.5f * a), h * (0.12f + 0.15f * b), w * 0.75f)
+            orb(Cyan, w * (0.95f - 0.5f * b), h * (0.45f + 0.15f * c), w * 0.7f)
+            orb(Pink, w * (0.2f + 0.4f * c), h * (0.92f - 0.2f * a), w * 0.8f)
+        }
+        content()
+    }
+}
+
+/** Pulsing glass lock badge. */
+@Composable
+fun LockBadge(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit = {
+        Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(40.dp))
+    }
+) {
+    val t = rememberInfiniteTransition(label = "badge")
+    val pulse by t.animateFloat(
+        initialValue = 1f, targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "pulse"
+    )
+    val ring by t.animateFloat(
+        initialValue = 0.15f, targetValue = 0.45f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse), label = "ring"
+    )
+    Box(modifier.size(112.dp), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(104.dp).scale(pulse)
+                .background(Brush.radialGradient(listOf(Accent.copy(alpha = ring + 0.1f), Color.Transparent)), CircleShape)
+        )
+        Box(
+            Modifier.size(84.dp).clip(CircleShape)
+                .background(Brush.linearGradient(listOf(Accent.copy(alpha = 0.9f), Violet.copy(alpha = 0.9f))))
+                .border(
+                    1.dp,
+                    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.8f), Color.White.copy(alpha = 0.1f))),
+                    CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) { content() }
+    }
+}
+
+suspend fun Animatable<Float, AnimationVector1D>.shakeIt() {
+    repeat(3) {
+        animateTo(18f, tween(45))
+        animateTo(-18f, tween(45))
+    }
+    animateTo(0f, tween(45))
+}
+
+@Composable
+fun PrimaryButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.97f else 1f, spring(Spring.DampingRatioMediumBouncy), label = "btn"
+    )
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier.fillMaxWidth().height(54.dp).scale(scale).clip(shape)
+            .background(
+                if (enabled) Brush.linearGradient(listOf(Accent, Violet))
+                else Brush.linearGradient(listOf(Idle, Idle))
+            )
+            .border(
+                1.dp,
+                Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.6f), Color.White.copy(alpha = 0.1f))),
+                shape
+            )
+            .drawBehind {
+                val h = size.height * 0.5f
+                drawRect(
+                    Brush.verticalGradient(
+                        listOf(Color.White.copy(alpha = 0.18f), Color.Transparent), startY = 0f, endY = h
+                    ),
+                    size = Size(size.width, h)
+                )
+            }
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            color = if (enabled) Color.White else TextLo,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 16.sp
+        )
+    }
+}
+
+@Composable
+fun PinDots(count: Int, filled: Int, error: Boolean) {
+    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        repeat(count) { i ->
+            val on = i < filled
+            val scale by animateFloatAsState(
+                if (on) 1.3f else 1f, spring(Spring.DampingRatioMediumBouncy), label = "dot"
+            )
+            val color by animateColorAsState(
+                if (error) Bad else if (on) Accent else Idle, label = "dotColor"
+            )
+            Box(Modifier.size(14.dp).scale(scale).background(color, CircleShape))
+        }
+    }
+}
+
+@Composable
+fun PadKey(enabled: Boolean = true, onClick: () -> Unit, content: @Composable () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.84f else 1f,
+        spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMedium),
+        label = "key"
+    )
+    Box(
+        Modifier.size(70.dp).scale(scale)
+            .glass(CircleShape, tint = if (pressed) Accent else Color.White, strength = if (pressed) 1.8f else 1f)
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) { content() }
+}
+
+@Composable
+private fun DigitKey(label: String, onClick: () -> Unit) {
+    PadKey(onClick = onClick) {
+        Text(label, color = TextHi, fontSize = 26.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+fun PinPad(value: String, maxLen: Int, onChange: (String) -> Unit, onSubmit: (() -> Unit)? = null) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        listOf("123", "456", "789").forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                row.forEach { ch ->
+                    DigitKey(ch.toString()) { if (value.length < maxLen) onChange(value + ch) }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            DigitKey("←") { if (value.isNotEmpty()) onChange(value.dropLast(1)) }
+            DigitKey("0") { if (value.length < maxLen) onChange(value + "0") }
+            if (onSubmit != null) {
+                PadKey(enabled = value.length >= 4, onClick = onSubmit) {
+                    Text("OK", color = Good, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Spacer(Modifier.size(70.dp))
+            }
+        }
+    }
+}
+
+@Composable
+fun PatternPad(modifier: Modifier = Modifier, error: Boolean, onComplete: (List<Int>) -> Unit) {
+    var nodes by remember { mutableStateOf(listOf<Int>()) }
+    var pointer by remember { mutableStateOf<Offset?>(null) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var frozen by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val done by rememberUpdatedState(onComplete)
+    val tone = if (frozen && error) Bad else Accent
+
+    fun centre(i: Int): Offset {
+        val cell = boxSize.width / 3f
+        return Offset(cell * (i % 3) + cell / 2f, cell * (i / 3) + cell / 2f)
+    }
+
+    fun hit(p: Offset): Int? {
+        val r = boxSize.width / 3f * 0.34f
+        for (i in 0..8) {
+            if ((centre(i) - p).getDistance() < r) return i
+        }
+        return null
+    }
+
+    fun finish() {
+        val result = nodes
+        pointer = null
+        if (result.isEmpty() || frozen) return
+        frozen = true
+        done(result)
+        scope.launch {
+            delay(650)
+            nodes = emptyList()
+            frozen = false
+        }
+    }
+
+    Canvas(
+        modifier = modifier
+            .aspectRatio(1f)
+            .onSizeChanged { boxSize = it }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = { o ->
+                        if (!frozen) {
+                            nodes = emptyList()
+                            pointer = o
+                            val h = hit(o)
+                            if (h != null) nodes = listOf(h)
+                        }
+                    },
+                    onDragEnd = { finish() },
+                    onDragCancel = { finish() },
+                    onDrag = { change, _ ->
+                        if (!frozen) {
+                            pointer = change.position
+                            val h = hit(change.position)
+                            if (h != null && h !in nodes) nodes = nodes + h
+                        }
+                    }
+                )
+            }
+    ) {
+        val cell = size.width / 3f
+        fun c(i: Int) = Offset(cell * (i % 3) + cell / 2f, cell * (i / 3) + cell / 2f)
+        val stroke = 7.dp.toPx()
+        for (k in 0 until nodes.size - 1) {
+            drawLine(tone, c(nodes[k]), c(nodes[k + 1]), strokeWidth = stroke, cap = StrokeCap.Round)
+        }
+        val p = pointer
+        if (p != null && nodes.isNotEmpty()) {
+            drawLine(tone.copy(alpha = 0.55f), c(nodes.last()), p, strokeWidth = stroke, cap = StrokeCap.Round)
+        }
+        for (i in 0..8) {
+            val sel = i in nodes
+            if (sel) drawCircle(tone.copy(alpha = 0.22f), radius = 30.dp.toPx(), center = c(i))
+            drawCircle(
+                if (sel) tone else Idle,
+                radius = if (sel) 13.dp.toPx() else 8.dp.toPx(),
+                center = c(i)
+            )
+        }
+    }
+}
+
+/** Used on lock screens: verifies a PIN / password / pattern. */
+@Composable
+fun CredentialEntry(kind: Kind, pinLen: Int, verify: (String) -> Boolean, onSuccess: () -> Unit) {
+    val shake = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    var pin by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf(false) }
+
+    fun fail() {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        scope.launch {
+            err = true
+            shake.shakeIt()
+            delay(120)
+            err = false
+            pin = ""
+            pass = ""
+        }
+    }
+
+    LaunchedEffect(pin) {
+        if (kind == Kind.PIN && pinLen > 0 && pin.length == pinLen) {
+            if (verify(pin)) onSuccess() else fail()
+        }
+    }
+
+    Column(
+        Modifier.offset { IntOffset(shake.value.roundToInt(), 0) },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        when (kind) {
+            Kind.PIN -> {
+                PinDots(count = pinLen, filled = pin.length, error = err)
+                Spacer(Modifier.height(26.dp))
+                PinPad(value = pin, maxLen = pinLen, onChange = { if (!err) pin = it })
+            }
+            Kind.PATTERN -> {
+                PatternPad(Modifier.fillMaxWidth(0.78f), error = err) { nodes ->
+                    if (nodes.size >= 4 && verify(nodes.joinToString(""))) onSuccess() else fail()
+                }
+            }
+            Kind.PASSWORD -> {
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it },
+                    singleLine = true,
+                    isError = err,
+                    shape = RoundedCornerShape(18.dp),
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (verify(pass)) onSuccess() else fail() }),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(16.dp))
+                PrimaryButton("Unlock") { if (verify(pass)) onSuccess() else fail() }
+            }
+        }
+    }
+}
+
+/** Create + confirm a PIN / password / pattern. */
+@Composable
+fun CredentialSetup(kind: Kind, onDone: (String) -> Unit) {
+    var first by remember(kind) { mutableStateOf<String?>(null) }
+    var pin by remember(kind) { mutableStateOf("") }
+    var pass by remember(kind) { mutableStateOf("") }
+    var msg by remember(kind) { mutableStateOf("") }
+    val shake = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+
+    fun accept(v: String) {
+        val f = first
+        if (f == null) {
+            first = v
+            msg = ""
+            pin = ""
+            pass = ""
+        } else if (f == v) {
+            onDone(v)
+        } else {
+            msg = "Those did not match. Try again."
+            first = null
+            pin = ""
+            pass = ""
+            scope.launch { shake.shakeIt() }
+        }
+    }
+
+    val confirming = first != null
+    val title = when (kind) {
+        Kind.PIN -> if (confirming) "Confirm your PIN" else "Create a PIN (4 to 8 digits)"
+        Kind.PASSWORD -> if (confirming) "Repeat your password" else "Create a password (4+ characters)"
+        Kind.PATTERN -> if (confirming) "Draw it again to confirm" else "Draw an unlock pattern (4+ dots)"
+    }
+
+    Column(
+        Modifier.offset { IntOffset(shake.value.roundToInt(), 0) },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(title, color = TextHi, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        AnimatedVisibility(visible = msg.isNotEmpty()) {
+            Text(msg, color = Bad, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        Spacer(Modifier.height(22.dp))
+        when (kind) {
+            Kind.PIN -> {
+                PinDots(count = maxOf(4, pin.length), filled = pin.length, error = false)
+                Spacer(Modifier.height(24.dp))
+                PinPad(value = pin, maxLen = 8, onChange = { pin = it }, onSubmit = { if (pin.length >= 4) accept(pin) })
+            }
+            Kind.PATTERN -> {
+                PatternPad(Modifier.fillMaxWidth(0.8f), error = msg.isNotEmpty()) { nodes ->
+                    if (nodes.size < 4) {
+                        msg = "Connect at least 4 dots"
+                        scope.launch { shake.shakeIt() }
+                    } else {
+                        accept(nodes.joinToString(""))
+                    }
+                }
+            }
+            Kind.PASSWORD -> {
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    label = { Text(if (confirming) "Repeat password" else "New password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (pass.length >= 4) accept(pass) }),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(16.dp))
+                PrimaryButton(if (confirming) "Confirm" else "Continue", enabled = pass.length >= 4) { accept(pass) }
+            }
+        }
+    }
+}
+
+@Composable
+fun KindChips(selected: Kind, onSelect: (Kind) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(Kind.PIN to "PIN", Kind.PASSWORD to "Password", Kind.PATTERN to "Pattern").forEach { (k, label) ->
+            val sel = k == selected
+            val bg by animateColorAsState(if (sel) Accent.copy(alpha = 0.85f) else Color.Transparent, label = "chip")
+            Box(
+                Modifier.weight(1f).height(44.dp)
+                    .glass(RoundedCornerShape(14.dp), strength = 0.8f)
+                    .background(bg)
+                    .clickable { onSelect(k) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(label, color = if (sel) Color.White else TextLo, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+val QUESTIONS = listOf(
+    "What was your first pet's name?",
+    "What is your mother's maiden name?",
+    "In which city were you born?",
+    "What was the name of your first school?",
+    "Who was your favourite teacher?",
+    "Write my own question..."
+)
+
+@Composable
+fun QuestionSetup(buttonText: String, onSave: (String, String) -> Unit) {
+    var idx by remember { mutableIntStateOf(0) }
+    var custom by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf("") }
+    val isCustom = idx == QUESTIONS.lastIndex
+    val question = if (isCustom) custom.trim() else QUESTIONS[idx]
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        QUESTIONS.forEachIndexed { i, q ->
+            val sel = i == idx
+            val tint by animateColorAsState(if (sel) Accent else Color.White, label = "q")
+            Row(
+                Modifier.fillMaxWidth()
+                    .glass(RoundedCornerShape(16.dp), tint = tint, strength = if (sel) 1.3f else 0.8f)
+                    .clickable { idx = i }.padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = sel, onClick = { idx = i },
+                    colors = RadioButtonDefaults.colors(selectedColor = Accent, unselectedColor = TextLo)
+                )
+                Text(q, color = TextHi, modifier = Modifier.padding(start = 4.dp))
+            }
+        }
+        AnimatedVisibility(visible = isCustom) {
+            OutlinedTextField(
+                value = custom, onValueChange = { custom = it }, singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                label = { Text("Your question") }, colors = fieldColors(), modifier = Modifier.fillMaxWidth()
+            )
+        }
+        OutlinedTextField(
+            value = answer, onValueChange = { answer = it }, singleLine = true,
+            shape = RoundedCornerShape(18.dp),
+            label = { Text("Your answer") }, colors = fieldColors(), modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(4.dp))
+        PrimaryButton(buttonText, enabled = question.length >= 4 && answer.trim().length >= 2) {
+            onSave(question, answer)
+        }
+    }
+}
+
+package ks.dev.applocker.app
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+@Composable
+fun LockScreen(
+    title: String,
+    subtitle: String,
+    appIcon: ImageBitmap?,
+    kind: Kind,
+    pinLen: Int,
+    question: String?,
+    fingerprint: Boolean,
+    onFingerprint: () -> Unit,
+    verify: (String) -> Boolean,
+    verifyAnswer: (String) -> Boolean,
+    onSuccess: () -> Unit,
+    onForgotSuccess: () -> Unit
+) {
+    var forgot by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+
+    LaunchedEffect(Unit) {
+        if (fingerprint) {
+            delay(350)
+            onFingerprint()
+        }
+    }
+
+    Backdrop {
+        Column(
+            Modifier.fillMaxSize()
+                .then(if (kind == Kind.PATTERN && !forgot) Modifier else Modifier.verticalScroll(scroll))
+                .padding(horizontal = 28.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            LockBadge {
+                if (appIcon != null) {
+                    Image(
+                        bitmap = appIcon, contentDescription = null,
+                        modifier = Modifier.size(50.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                } else {
+                    Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(40.dp))
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+            Text(title, color = TextHi, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+            Text(
+                subtitle, color = TextLo, fontSize = 14.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Spacer(Modifier.height(26.dp))
+
+            AnimatedContent(
+                targetState = forgot,
+                transitionSpec = {
+                    (fadeIn(tween(250)) + slideInVertically { it / 8 }) togetherWith fadeOut(tween(150))
+                },
+                label = "lockmode"
+            ) { isForgot ->
+                if (!isForgot) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CredentialEntry(kind, pinLen, verify, onSuccess)
+                        Spacer(Modifier.height(18.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (fingerprint) {
+                                TextButton(onClick = onFingerprint) { Text("Use fingerprint", color = Accent) }
+                            }
+                            if (question != null) {
+                                TextButton(onClick = { forgot = true }) { Text("Forgot password?", color = TextLo) }
+                            }
+                        }
+                    }
+                } else {
+                    ForgotPanel(question ?: "", verifyAnswer, onForgotSuccess) { forgot = false }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ForgotPanel(question: String, verifyAnswer: (String) -> Boolean, onSuccess: () -> Unit, onBack: () -> Unit) {
+    var answer by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf(false) }
+    val shake = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+
+    fun submit() {
+        if (verifyAnswer(answer)) {
+            onSuccess()
+        } else {
+            err = true
+            scope.launch { shake.shakeIt() }
+        }
+    }
+
+    Column(
+        Modifier.offset { IntOffset(shake.value.roundToInt(), 0) },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Security question", color = Accent, fontWeight = FontWeight.SemiBold)
+        Text(
+            question, color = TextHi, textAlign = TextAlign.Center,
+            modifier = Modifier.padding(vertical = 10.dp)
+        )
+        OutlinedTextField(
+            value = answer,
+            onValueChange = { answer = it; err = false },
+            singleLine = true,
+            isError = err,
+            label = { Text("Your answer") },
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (err) {
+            Text("That is not the answer saved for this phone.", color = Bad, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "A correct answer unlocks and removes your current password. You can then set a new one.",
+            color = TextLo, fontSize = 12.sp, textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(14.dp))
+        PrimaryButton("Unlock and remove password") { submit() }
+        TextButton(onClick = onBack) { Text("Back", color = TextLo) }
+    }
+}
+
+class LockActivity : FragmentActivity() {
+
+    companion object {
+        const val EXTRA_PKG = "pkg"
+        const val EXTRA_GUARD = "guard"
+    }
+
+    private var target = ""
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        target = intent.getStringExtra(EXTRA_PKG) ?: ""
+        val guard = intent.getBooleanExtra(EXTRA_GUARD, false)
+
+        if (!Store.hasCredential(this)) {
+            LockState.unlocked = target
+            finish()
+            return
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { goHome() }
+        })
+
+        val info: Pair<String, ImageBitmap>? = if (guard) null else try {
+            val ai = packageManager.getApplicationInfo(target, 0)
+            Pair(
+                packageManager.getApplicationLabel(ai).toString(),
+                packageManager.getApplicationIcon(ai).toBitmap(160, 160).asImageBitmap()
+            )
+        } catch (e: Exception) {
+            null
+        }
+        val label = info?.first ?: "this app"
+        val kind = Store.kind(this)
+        val pinLen = Store.pinLength(this)
+        val question = Store.question(this)
+        val fp = Store.fingerprintEnabled(this) && Bio.available(this)
+
+        setContent {
+            AppLockerTheme {
+                LockScreen(
+                    title = if (guard) "App Locker is protected" else label,
+                    subtitle = if (guard) "Enter your password to continue" else "Locked by App Locker",
+                    appIcon = info?.second,
+                    kind = kind,
+                    pinLen = pinLen,
+                    question = question,
+                    fingerprint = fp,
+                    onFingerprint = { Bio.prompt(this@LockActivity, "Unlock " + label) { succeed() } },
+                    verify = { Store.verify(this@LockActivity, it) },
+                    verifyAnswer = { Store.checkAnswer(this@LockActivity, it) },
+                    onSuccess = { succeed() },
+                    onForgotSuccess = {
+                        Store.clearCredential(this@LockActivity)
+                        succeed()
+                    }
+                )
+            }
+        }
+    }
+
+    private fun succeed() {
+        LockState.unlocked = target
+        finish()
+        overridePendingTransition(0, android.R.anim.fade_out)
+    }
+
+    private fun goHome() {
+        val h = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_HOME)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(h)
+        finish()
+    }
+}
+
+package ks.dev.applocker.app
+
+import android.app.admin.DeviceAdminReceiver
+import android.content.Context
+import android.content.Intent
+
+class AdminReceiver : DeviceAdminReceiver() {
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence =
+        "Turning this off lets App Locker be uninstalled without your password."
+}
+
+package ks.dev.applocker.app
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.InputMethodManager
+
+class LockerService : AccessibilityService() {
+
+    private var lastLaunchPkg = ""
+    private var lastLaunchAt = 0L
+    private var lastScanAt = 0L
+    private var imeCache: Set<String> = emptySet()
+    private var imeCachedAt = 0L
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val e = event ?: return
+        val pkg = e.packageName?.toString() ?: return
+        if (pkg == packageName) return
+        if (!Store.hasCredential(this)) return
+
+        when (e.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> onWindowChanged(pkg)
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (pkg in GUARD_PKGS) maybeGuard(pkg)
+        }
+    }
+
+    override fun onInterrupt() {}
+
+    private fun onWindowChanged(pkg: String) {
+        if (pkg in IGNORED_PKGS || pkg in imePackages()) return
+
+        // Moving to a different app ends the previous unlock.
+        val open = LockState.unlocked
+        if (open != null && open != pkg) LockState.unlocked = null
+        if (LockState.unlocked == pkg) return
+
+        if (Store.isLocked(this, pkg)) {
+            launchLock(pkg, false)
+            return
+        }
+        if (pkg in GUARD_PKGS) maybeGuard(pkg)
+    }
+
+    /** Asks for the password when Settings / the uninstall dialog is showing App Locker. */
+    private fun maybeGuard(pkg: String) {
+        if (!Store.protectSelf(this)) return
+        if (LockState.unlocked == pkg) return
+        val now = SystemClock.elapsedRealtime()
+        // App Locker opened this system screen itself a moment ago.
+        if (now < LockState.graceUntil) return
+        if (now - lastScanAt < 300) return
+        lastScanAt = now
+
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != pkg) return
+        if (mentionsApp(root)) launchLock(pkg, true)
+    }
+
+    private fun mentionsApp(root: AccessibilityNodeInfo): Boolean {
+        val stack = ArrayList<AccessibilityNodeInfo>()
+        stack.add(root)
+        var seen = 0
+        while (stack.isNotEmpty() && seen < 500) {
+            val n = stack.removeAt(stack.size - 1)
+            seen++
+            val t = n.text?.toString()
+            val d = n.contentDescription?.toString()
+            if ((t != null && t.contains(APP_NAME, ignoreCase = true)) ||
+                (d != null && d.contains(APP_NAME, ignoreCase = true))
+            ) return true
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i)
+                if (c != null) stack.add(c)
+            }
+        }
+        return false
+    }
+
+    private fun launchLock(pkg: String, guard: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (pkg == lastLaunchPkg && now - lastLaunchAt < 700) return
+        lastLaunchPkg = pkg
+        lastLaunchAt = now
+        val i = Intent(this, LockActivity::class.java)
+            .putExtra(LockActivity.EXTRA_PKG, pkg)
+            .putExtra(LockActivity.EXTRA_GUARD, guard)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
+        try { startActivity(i) } catch (e: Exception) { }
+    }
+
+    private fun imePackages(): Set<String> {
+        val now = SystemClock.elapsedRealtime()
+        if (now - imeCachedAt < 30_000L && imeCache.isNotEmpty()) return imeCache
+        imeCache = try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.enabledInputMethodList.map { it.packageName }.toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+        imeCachedAt = now
+        return imeCache
+    }
+
+    companion object {
+        private val IGNORED_PKGS = setOf(
+            "com.android.systemui",
+            "android",
+            "com.google.android.permissioncontroller",
+            "com.android.permissioncontroller"
+        )
+        private val GUARD_PKGS = setOf(
+            "com.android.settings",
+            "com.google.android.packageinstaller",
+            "com.android.packageinstaller",
+            "com.samsung.android.packageinstaller",
+            "com.miui.packageinstaller"
+        )
+    }
+}
+
+package ks.dev.applocker.app
+
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Base64
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+
+const val APP_NAME = "App Locker"
+
+enum class Kind { PIN, PASSWORD, PATTERN }
+
+object LockState {
+    @Volatile var unlocked: String? = null
+    @Volatile var graceUntil: Long = 0L
+    @Volatile var mainAuthed: Boolean = false
+}
+
+object Store {
+    private fun sp(c: Context): SharedPreferences =
+        c.applicationContext.getSharedPreferences("applocker_store", Context.MODE_PRIVATE)
+
+    private fun hash(secret: String, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(secret.toCharArray(), salt, 12000, 256)
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+    }
+
+    private fun enc(b: ByteArray): String = Base64.encodeToString(b, Base64.NO_WRAP)
+    private fun dec(s: String): ByteArray = Base64.decode(s, Base64.NO_WRAP)
+    private fun norm(s: String): String = s.trim().lowercase(Locale.ROOT)
+
+    private fun put(e: SharedPreferences.Editor, prefix: String, input: String): SharedPreferences.Editor {
+        val salt = ByteArray(16)
+        SecureRandom().nextBytes(salt)
+        return e.putString(prefix + "_salt", enc(salt)).putString(prefix + "_hash", enc(hash(input, salt)))
+    }
+
+    private fun check(c: Context, prefix: String, input: String): Boolean {
+        val p = sp(c)
+        val salt = p.getString(prefix + "_salt", null) ?: return false
+        val h = p.getString(prefix + "_hash", null) ?: return false
+        return MessageDigest.isEqual(hash(input, dec(salt)), dec(h))
+    }
+
+    fun hasCredential(c: Context): Boolean = sp(c).getString("cred_hash", null) != null
+    fun wasOnboarded(c: Context): Boolean = sp(c).getBoolean("onboarded", false)
+    fun kind(c: Context): Kind =
+        try { Kind.valueOf(sp(c).getString("cred_kind", "PIN") ?: "PIN") } catch (e: Exception) { Kind.PIN }
+    fun pinLength(c: Context): Int = sp(c).getInt("pin_len", 4)
+
+    fun setCredential(c: Context, kind: Kind, secret: String) {
+        put(sp(c).edit(), "cred", secret)
+            .putString("cred_kind", kind.name)
+            .putInt("pin_len", if (kind == Kind.PIN) secret.length else 0)
+            .putBoolean("onboarded", true)
+            .apply()
+    }
+
+    fun verify(c: Context, secret: String): Boolean = check(c, "cred", secret)
+
+    fun clearCredential(c: Context) {
+        sp(c).edit().remove("cred_hash").remove("cred_salt").apply()
+    }
+
+    fun question(c: Context): String? = sp(c).getString("sec_q", null)
+
+    fun setQuestion(c: Context, q: String, answer: String) {
+        put(sp(c).edit().putString("sec_q", q.trim()), "sec", norm(answer)).apply()
+    }
+
+    fun checkAnswer(c: Context, answer: String): Boolean = check(c, "sec", norm(answer))
+
+    fun fingerprintEnabled(c: Context): Boolean = sp(c).getBoolean("fp", true)
+    fun setFingerprint(c: Context, on: Boolean) { sp(c).edit().putBoolean("fp", on).apply() }
+
+    fun protectSelf(c: Context): Boolean = sp(c).getBoolean("protect_self", true)
+    fun setProtectSelf(c: Context, on: Boolean) { sp(c).edit().putBoolean("protect_self", on).apply() }
+
+    fun lockedApps(c: Context): Set<String> = HashSet(sp(c).getStringSet("locked", emptySet()) ?: emptySet())
+    fun setLockedApps(c: Context, s: Set<String>) { sp(c).edit().putStringSet("locked", HashSet(s)).apply() }
+    fun isLocked(c: Context, pkg: String): Boolean =
+        hasCredential(c) && (sp(c).getStringSet("locked", emptySet())?.contains(pkg) == true)
+}
+
+object Perm {
+    fun accessibilityOn(c: Context): Boolean {
+        val enabled = Settings.Secure.getString(c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            ?: return false
+        val me = ComponentName(c, LockerService::class.java)
+        return enabled.split(':').any { ComponentName.unflattenFromString(it) == me }
+    }
+
+    fun overlayOn(c: Context): Boolean = Settings.canDrawOverlays(c)
+
+    fun adminOn(c: Context): Boolean {
+        val dpm = c.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        return dpm.isAdminActive(ComponentName(c, AdminReceiver::class.java))
+    }
+}
+
+object Sys {
+    private fun go(c: Context, i: Intent) {
+        LockState.graceUntil = SystemClock.elapsedRealtime() + 120_000L
+        try { c.startActivity(i) } catch (e: Exception) { }
+    }
+
+    fun openAccessibility(c: Context) = go(c, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+
+    fun openOverlay(c: Context) =
+        go(c, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + c.packageName)))
+
+    fun openAppInfo(c: Context) =
+        go(c, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + c.packageName)))
+
+    fun requestAdmin(c: Context) = go(
+        c,
+        Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+            .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(c, AdminReceiver::class.java))
+            .putExtra(
+                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Stops App Locker from being uninstalled without your password."
+            )
+    )
+
+    fun removeAdmin(c: Context) {
+        try {
+            val dpm = c.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            dpm.removeActiveAdmin(ComponentName(c, AdminReceiver::class.java))
+        } catch (e: Exception) { }
+    }
+}
+
+object Bio {
+    // BIOMETRIC_WEAK also accepts "strong" sensors. Many phones (including budget Samsung
+    // models) certify their fingerprint sensor as Weak, which BIOMETRIC_STRONG rejects.
+    private const val AUTH = BiometricManager.Authenticators.BIOMETRIC_WEAK
+
+    private fun status(c: Context): Int = BiometricManager.from(c).canAuthenticate(AUTH)
+
+    fun available(c: Context): Boolean = status(c) == BiometricManager.BIOMETRIC_SUCCESS
+
+    fun needsEnroll(c: Context): Boolean = status(c) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+
+    fun reason(c: Context): String = when (val s = status(c)) {
+        BiometricManager.BIOMETRIC_SUCCESS -> "Ready"
+        BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> "No fingerprint is saved on this phone yet."
+        BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE -> "This phone does not report a fingerprint sensor."
+        BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE -> "The sensor is busy right now. Try again in a moment."
+        BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED -> "A security update is needed before biometrics work."
+        BiometricManager.BIOMETRIC_ERROR_UNSUPPORTED -> "Biometrics are not supported on this Android version."
+        else -> "Biometrics unavailable (code $s)."
+    }
+
+    /** Opens the phone's own "add fingerprint" screen. */
+    fun openEnroll(c: Context) {
+        LockState.graceUntil = SystemClock.elapsedRealtime() + 120_000L
+        val tries = listOf(
+            Intent(Settings.ACTION_BIOMETRIC_ENROLL).putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, AUTH),
+            Intent(Settings.ACTION_FINGERPRINT_ENROLL),
+            Intent(Settings.ACTION_SECURITY_SETTINGS)
+        )
+        for (i in tries) {
+            try {
+                c.startActivity(i)
+                return
+            } catch (e: Exception) { }
+        }
+    }
+
+    fun prompt(act: FragmentActivity, title: String, onOk: () -> Unit) {
+        val cb = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { onOk() }
+        }
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle("Use your fingerprint")
+            .setNegativeButtonText("Use password")
+            .setAllowedAuthenticators(AUTH)
+            .build()
+        try {
+            BiometricPrompt(act, ContextCompat.getMainExecutor(act), cb).authenticate(info)
+        } catch (e: Exception) { }
+    }
+}
+
+package ks.dev.applocker.app
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+const val BRAND_OWNER = "KS"
+const val BRAND_DEV = "Kaviru Sadil"
+
+/** The KS owner logo (res/drawable/ks_brand.png). Falls back to a "KS" badge if the file is missing. */
+@Composable
+fun BrandMark(size: Dp, modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    val id = remember { ctx.resources.getIdentifier("ks_brand", "drawable", ctx.packageName) }
+    if (id != 0) {
+        Image(
+            painter = painterResource(id),
+            contentDescription = "KS logo",
+            modifier = modifier.size(size)
+        )
+    } else {
+        Box(
+            modifier.size(size).clip(CircleShape)
+                .background(Brush.linearGradient(listOf(Accent, Violet))),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("KS", color = Color.White, fontSize = (size.value * 0.36f).sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+/** Small glass pill: logo + "Owned by KS / Developed by Kaviru Sadil". */
+@Composable
+fun BrandFooter(modifier: Modifier = Modifier) {
+    Row(
+        modifier.glass(RoundedCornerShape(26.dp), strength = 0.8f)
+            .padding(start = 10.dp, end = 18.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        BrandMark(30.dp)
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text("Owned by $BRAND_OWNER", color = TextHi, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Developed by $BRAND_DEV", color = TextLo, fontSize = 11.sp)
+        }
+    }
+}
+
+/** Larger About card for Settings. */
+@Composable
+fun BrandCard(modifier: Modifier = Modifier) {
+    GlassCard(modifier.fillMaxWidth(), RoundedCornerShape(26.dp), strength = 1.1f) {
+        Column(
+            Modifier.fillMaxWidth().padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            BrandMark(64.dp)
+            Spacer(Modifier.height(12.dp))
+            Text("Owned by $BRAND_OWNER", color = TextHi, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "Developed by $BRAND_DEV", color = TextLo, fontSize = 14.sp,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            Spacer(Modifier.height(12.dp))
+            Text("App Locker 1.0", color = TextHi, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("© 2026 KS. All rights reserved.", color = TextLo, fontSize = 11.sp)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Your password and answer are stored only on this phone, as salted hashes.",
+                color = TextLo, fontSize = 11.sp, textAlign = TextAlign.Center
+            )
+        }
+    }
+}
