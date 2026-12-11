@@ -27,6 +27,25 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Prepare permanent signing key
+        env:
+          KS_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            if keytool -list -storetype pkcs12 -keystore "$RUNNER_TEMP/release.p12" -storepass "$KS_PASS" > /dev/null 2>&1; then
+              echo "KEYSTORE_PATH=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+              echo "KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+              echo "KEY_ALIAS=applocker" >> "$GITHUB_ENV"
+              echo "Using the permanent signing key"
+            else
+              echo "::warning::Signing key could not be read, using the debug key"
+            fi
+          else
+            echo "::warning::No signing key secret found, using the debug key"
+          fi
+
       - name: Build release APK
         run: |
           set -o pipefail
